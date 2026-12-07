@@ -1,5 +1,6 @@
 export interface Env {
   COINGECKO_API_KEY?: string;
+  COINGECKO_DEMO_API_KEY?: string;
   SOLANA_RPC_URL?: string;
   COINGECKO_API_BASE?: string;
   COINGECKO_ONCHAIN_PUBLIC_BASE?: string;

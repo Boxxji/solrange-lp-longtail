@@ -10,6 +10,8 @@ function parseNum(v: unknown): number | null {
   return null;
 }
 
+const UA = "SolRange/1.0 (+https://github.com/Boxxji/solrange-lp-longtail)";
+
 function getOnchainConfig(env: Env): {
   baseUrl: string;
   headers: Record<string, string>;
@@ -22,7 +24,11 @@ function getOnchainConfig(env: Env): {
     ).replace(/\/$/, "");
     return {
       baseUrl: `${proBase}/onchain`,
-      headers: { Accept: "application/json", "x-cg-pro-api-key": apiKey },
+      headers: {
+        Accept: "application/json",
+        "User-Agent": UA,
+        "x-cg-pro-api-key": apiKey,
+      },
       mode: "coingecko_pro_onchain",
     };
   }
@@ -31,9 +37,18 @@ function getOnchainConfig(env: Env): {
   ).replace(/\/$/, "");
   return {
     baseUrl: pubBase,
-    headers: { Accept: "application/json;version=20230302" },
+    headers: { Accept: "application/json;version=20230302", "User-Agent": UA },
     mode: "coingecko_geckoterminal_public",
   };
+}
+
+function getCoinGeckoV3Headers(env: Env): Record<string, string> {
+  const headers: Record<string, string> = { Accept: "application/json", "User-Agent": UA };
+  const proKey = env.COINGECKO_API_KEY?.trim();
+  const demoKey = env.COINGECKO_DEMO_API_KEY?.trim();
+  if (proKey) headers["x-cg-pro-api-key"] = proKey;
+  else if (demoKey) headers["x-cg-demo-api-key"] = demoKey;
+  return headers;
 }
 
 export async function fetchGlobalCoinPriceUsd(
@@ -52,8 +67,7 @@ export async function fetchGlobalCoinPriceUsd(
         /\/$/,
         "",
       );
-  const headers: Record<string, string> = { Accept: "application/json" };
-  if (apiKey) headers["x-cg-pro-api-key"] = apiKey;
+  const headers = getCoinGeckoV3Headers(env);
 
   try {
     const res = await fetcher(
@@ -144,6 +158,180 @@ function buildDailyCandlesFromPrices(prices: number[][], limitDays: number): Ohl
   return candles.slice(-limitDays);
 }
 
+const KRAKEN_PAIRS: Record<string, string> = {
+  SOL: "SOLUSD",
+  WSOL: "SOLUSD",
+  JUP: "JUPUSD",
+  BONK: "BONKUSD",
+  RAY: "RAYUSD",
+  WIF: "WIFUSD",
+  JTO: "JTOUSD",
+  PYTH: "PYTHUSD",
+  USDC: "USDCUSD",
+};
+
+async function fetchKrakenDailyOhlc(
+  symbol: string,
+  fetcher: typeof fetch,
+  limitDays: number,
+): Promise<OhlcvCandle[]> {
+  const pair = KRAKEN_PAIRS[symbol.toUpperCase()];
+  if (!pair) return [];
+  try {
+    const res = await fetchWithEdgeCacheAndRetry(
+      `https://api.kraken.com/0/public/OHLC?pair=${pair}&interval=1440`,
+      { Accept: "application/json", "User-Agent": UA },
+      fetcher,
+      300,
+    );
+    if (!res.ok) return [];
+    const json = (await res.json()) as { result?: Record<string, unknown> };
+    const key = Object.keys(json.result ?? {}).find((k) => k !== "last");
+    if (!key) return [];
+    const rows = json.result?.[key];
+    if (!Array.isArray(rows)) return [];
+    return rows
+      .filter((r): r is unknown[] => Array.isArray(r) && r.length >= 7)
+      .slice(-limitDays)
+      .map((r) => ({
+        timestampSec: Number(r[0]),
+        open: Number(r[1]),
+        high: Number(r[2]),
+        low: Number(r[3]),
+        close: Number(r[4]),
+        volumeUsd: Number(r[6]) * Number(r[4]),
+      }))
+      .filter((c) => Number.isFinite(c.close) && c.close > 0);
+  } catch {
+    return [];
+  }
+}
+
+async function fetchRaydiumPoolsFallback(
+  mint: string,
+  fetcher: typeof fetch,
+): Promise<{
+  tokenSymbol: string;
+  tokenName: string;
+  coingeckoCoinId: string | null;
+  globalRefPriceUsd: number | null;
+  pools: SolanaPoolOverview[];
+  apiMode: string;
+} | null> {
+  const [priceRes, poolsRes] = await Promise.all([
+    fetchWithEdgeCacheAndRetry(
+      `https://api-v3.raydium.io/mint/price?mints=${encodeURIComponent(mint)}`,
+      { Accept: "application/json", "User-Agent": UA },
+      fetcher,
+      60,
+    ).catch(() => null),
+    fetchWithEdgeCacheAndRetry(
+      `https://api-v3.raydium.io/pools/info/mint?mint1=${encodeURIComponent(mint)}&poolType=all&poolSortField=volume24h&sortType=desc&pageSize=12&page=1`,
+      { Accept: "application/json", "User-Agent": UA },
+      fetcher,
+      90,
+    ).catch(() => null),
+  ]);
+
+  let refPrice: number | null = null;
+  if (priceRes && priceRes.ok) {
+    try {
+      const pj = (await priceRes.json()) as { data?: Record<string, string | number> };
+      refPrice = parseNum(pj.data?.[mint]);
+    } catch {
+      refPrice = null;
+    }
+  }
+
+  let rawPools: Array<Record<string, unknown>> = [];
+  if (poolsRes && poolsRes.ok) {
+    try {
+      const lj = (await poolsRes.json()) as {
+        data?: { data?: Array<Record<string, unknown>> };
+      };
+      if (Array.isArray(lj.data?.data)) rawPools = lj.data.data;
+    } catch {
+      rawPools = [];
+    }
+  }
+  if (rawPools.length === 0) return null;
+
+  let tokenSymbol = "TOKEN";
+  let tokenName = "Solana Token";
+  const pools: SolanaPoolOverview[] = [];
+
+  for (const p of rawPools) {
+    const mintA = (p.mintA ?? {}) as Record<string, unknown>;
+    const mintB = (p.mintB ?? {}) as Record<string, unknown>;
+    const addr = String(p.id ?? "");
+    if (!addr) continue;
+    const mintAAddr = String(mintA.address ?? "");
+    const mintBAddr = String(mintB.address ?? "");
+    const matched = mintAAddr === mint ? mintA : mintBAddr === mint ? mintB : null;
+    if (matched) {
+      const sym = String(matched.symbol ?? tokenSymbol);
+      tokenSymbol = sym === "WSOL" ? "SOL" : sym;
+      tokenName = String(matched.name ?? tokenName);
+    }
+    const baseSym = String(mintA.symbol ?? "BASE") === "WSOL" ? "SOL" : String(mintA.symbol ?? "BASE");
+    const quoteSym = String(mintB.symbol ?? "USDC") === "WSOL" ? "SOL" : String(mintB.symbol ?? "USDC");
+    const name = `${baseSym} / ${quoteSym}`;
+    const dex = String(p.type ?? "").toLowerCase().includes("concentrated")
+      ? "raydium-clmm"
+      : "raydium";
+    const tvl = parseNum(p.tvl) ?? 0;
+    const day = (p.day ?? {}) as Record<string, unknown>;
+    const vol24 = parseNum(day.volume) ?? 0;
+    const rawFeeRate = parseNum(p.feeRate);
+    const feeTierBps =
+      rawFeeRate !== null && rawFeeRate > 0
+        ? Math.max(1, Math.round(rawFeeRate * 10_000))
+        : inferFeeTierBps(dex, name);
+    const basePriceUsd =
+      mintAAddr === mint && refPrice ? refPrice : parseNum(p.price) ?? refPrice ?? 0;
+    const rawFeeAprPct =
+      tvl > 0 ? ((vol24 * (feeTierBps / 10_000) * 365) / tvl) * 100 : 0;
+
+    pools.push({
+      address: addr,
+      name,
+      dex,
+      baseSymbol: baseSym,
+      quoteSymbol: quoteSym,
+      baseMint: mintAAddr,
+      basePriceUsd,
+      reserveUsd: tvl,
+      volume24hUsd: vol24,
+      estimatedFeeTierBps: feeTierBps,
+      rawFeeAprPct,
+      createdAt: null,
+      priceChange24hPct: null,
+      slippage1kBps: estimateSlippageBps(1_000, tvl, feeTierBps),
+      slippage10kBps: estimateSlippageBps(10_000, tvl, feeTierBps),
+      slippage50kBps: estimateSlippageBps(50_000, tvl, feeTierBps),
+      globalRefPriceUsd: mintAAddr === mint ? refPrice : null,
+      basisBps: mintAAddr === mint ? computeBasisBps(basePriceUsd, refPrice) : null,
+    });
+  }
+
+  let filtered = pools.filter((p) => p.reserveUsd >= 1_000);
+  if (filtered.length === 0) filtered = pools;
+  const qualityScore = (p: SolanaPoolOverview): number => {
+    const tvlVol = Math.sqrt(Math.max(p.reserveUsd, 0) * Math.max(p.volume24hUsd, 1));
+    return p.baseMint === mint ? tvlVol * 100 : tvlVol;
+  };
+  filtered.sort((a, b) => qualityScore(b) - qualityScore(a));
+
+  return {
+    tokenSymbol,
+    tokenName,
+    coingeckoCoinId: null,
+    globalRefPriceUsd: refPrice,
+    pools: filtered.slice(0, 12),
+    apiMode: "raydium_v3_fallback",
+  };
+}
+
 async function fetchPoolsFallbackOn429(
   mint: string,
   env: Env,
@@ -160,13 +348,13 @@ async function fetchPoolsFallbackOn429(
   const [dexRes, cgPriceRes] = await Promise.all([
     fetchWithEdgeCacheAndRetry(
       `https://api.dexscreener.com/tokens/v1/solana/${encodeURIComponent(mint)}`,
-      { Accept: "application/json" },
+      { Accept: "application/json", "User-Agent": UA },
       fetcher,
       90,
     ).catch(() => null),
     fetchWithEdgeCacheAndRetry(
       `${cgBase}/simple/token_price/solana?contract_addresses=${encodeURIComponent(mint)}&vs_currencies=usd`,
-      { Accept: "application/json" },
+      getCoinGeckoV3Headers(env),
       fetcher,
       120,
     ).catch(() => null),
@@ -197,7 +385,9 @@ async function fetchPoolsFallbackOn429(
       dexPairs = [];
     }
   }
-  if (dexPairs.length === 0) return null;
+  if (dexPairs.length === 0) {
+    return fetchRaydiumPoolsFallback(mint, fetcher);
+  }
 
   let tokenSymbol = "TOKEN";
   let tokenName = "Solana Token";
@@ -274,49 +464,137 @@ async function fetchPoolAndOhlcvFallbackOn429(
   limitDays: number,
 ): Promise<{ pool: SolanaPoolOverview; candles: OhlcvCandle[]; apiMode: string } | null> {
   const cgBase = (env.COINGECKO_API_BASE || "https://api.coingecko.com/api/v3").replace(/\/$/, "");
-  const dexRes = await fetchWithEdgeCacheAndRetry(
-    `https://api.dexscreener.com/latest/dex/pairs/solana/${encodeURIComponent(poolAddress)}`,
-    { Accept: "application/json" },
-    fetcher,
-    90,
-  ).catch(() => null);
-  if (!dexRes || !dexRes.ok) return null;
+  const [dexRes, rayRes] = await Promise.all([
+    fetchWithEdgeCacheAndRetry(
+      `https://api.dexscreener.com/latest/dex/pairs/solana/${encodeURIComponent(poolAddress)}`,
+      { Accept: "application/json", "User-Agent": UA },
+      fetcher,
+      90,
+    ).catch(() => null),
+    fetchWithEdgeCacheAndRetry(
+      `https://api-v3.raydium.io/pools/info/ids?ids=${encodeURIComponent(poolAddress)}`,
+      { Accept: "application/json", "User-Agent": UA },
+      fetcher,
+      90,
+    ).catch(() => null),
+  ]);
 
-  const dexJson = (await dexRes.json()) as {
-    pair?: Record<string, unknown>;
-    pairs?: Array<Record<string, unknown>>;
-  };
-  const p = dexJson.pair ?? dexJson.pairs?.[0];
-  if (!p) return null;
+  let pool: SolanaPoolOverview | null = null;
+  let apiMode = "coingecko_api_v3_plus_dex_fallback";
 
-  const base = (p.baseToken ?? {}) as Record<string, unknown>;
-  const quote = (p.quoteToken ?? {}) as Record<string, unknown>;
-  const liq = (p.liquidity ?? {}) as Record<string, unknown>;
-  const vol = (p.volume ?? {}) as Record<string, unknown>;
-  const chg = (p.priceChange ?? {}) as Record<string, unknown>;
-  const baseMint = String(base.address ?? "");
-  const dex = String(p.dexId ?? "solana-dex");
-  const baseSymbol = String(base.symbol ?? "BASE");
-  const quoteSymbol = String(quote.symbol ?? "USDC");
-  const name = `${baseSymbol} / ${quoteSymbol}`;
-  const basePriceUsd = parseNum(p.priceUsd) ?? 0;
-  const reserveUsd = parseNum(liq.usd) ?? 0;
-  const volume24hUsd = parseNum(vol.h24) ?? 0;
-  const feeTierBps = inferFeeTierBps(dex, name);
-  const rawFeeAprPct =
-    reserveUsd > 0 ? ((volume24hUsd * (feeTierBps / 10_000) * 365) / reserveUsd) * 100 : 0;
-  const createdMs = parseNum(p.pairCreatedAt);
+  if (dexRes && dexRes.ok) {
+    try {
+      const dexJson = (await dexRes.json()) as {
+        pair?: Record<string, unknown>;
+        pairs?: Array<Record<string, unknown>>;
+      };
+      const p = dexJson.pair ?? dexJson.pairs?.[0];
+      if (p) {
+        const base = (p.baseToken ?? {}) as Record<string, unknown>;
+        const quote = (p.quoteToken ?? {}) as Record<string, unknown>;
+        const liq = (p.liquidity ?? {}) as Record<string, unknown>;
+        const vol = (p.volume ?? {}) as Record<string, unknown>;
+        const chg = (p.priceChange ?? {}) as Record<string, unknown>;
+        const baseMint = String(base.address ?? "");
+        const dex = String(p.dexId ?? "solana-dex");
+        const baseSymbol = String(base.symbol ?? "BASE");
+        const quoteSymbol = String(quote.symbol ?? "USDC");
+        const name = `${baseSymbol} / ${quoteSymbol}`;
+        const basePriceUsd = parseNum(p.priceUsd) ?? 0;
+        const reserveUsd = parseNum(liq.usd) ?? 0;
+        const volume24hUsd = parseNum(vol.h24) ?? 0;
+        const feeTierBps = inferFeeTierBps(dex, name);
+        const rawFeeAprPct =
+          reserveUsd > 0 ? ((volume24hUsd * (feeTierBps / 10_000) * 365) / reserveUsd) * 100 : 0;
+        const createdMs = parseNum(p.pairCreatedAt);
+        pool = {
+          address: String(p.pairAddress ?? poolAddress),
+          name,
+          dex,
+          baseSymbol,
+          quoteSymbol,
+          baseMint,
+          basePriceUsd,
+          reserveUsd,
+          volume24hUsd,
+          estimatedFeeTierBps: feeTierBps,
+          rawFeeAprPct,
+          createdAt: createdMs ? new Date(createdMs).toISOString() : null,
+          priceChange24hPct: parseNum(chg.h24),
+          slippage1kBps: estimateSlippageBps(1_000, reserveUsd, feeTierBps),
+          slippage10kBps: estimateSlippageBps(10_000, reserveUsd, feeTierBps),
+          slippage50kBps: estimateSlippageBps(50_000, reserveUsd, feeTierBps),
+          globalRefPriceUsd: null,
+          basisBps: null,
+        };
+      }
+    } catch {
+      pool = null;
+    }
+  }
 
-  // Pull real 30d historical prices from CoinGecko API v3 market_chart
+  if (!pool && rayRes && rayRes.ok) {
+    try {
+      const rj = (await rayRes.json()) as { data?: Array<Record<string, unknown> | null> };
+      const rp = rj.data?.find((x): x is Record<string, unknown> => Boolean(x));
+      if (rp) {
+        const mintA = (rp.mintA ?? {}) as Record<string, unknown>;
+        const mintB = (rp.mintB ?? {}) as Record<string, unknown>;
+        const baseMint = String(mintA.address ?? "");
+        const baseSymbol = String(mintA.symbol ?? "BASE") === "WSOL" ? "SOL" : String(mintA.symbol ?? "BASE");
+        const quoteSymbol = String(mintB.symbol ?? "USDC") === "WSOL" ? "SOL" : String(mintB.symbol ?? "USDC");
+        const name = `${baseSymbol} / ${quoteSymbol}`;
+        const dex = String(rp.type ?? "").toLowerCase().includes("concentrated") ? "raydium-clmm" : "raydium";
+        const reserveUsd = parseNum(rp.tvl) ?? 0;
+        const day = (rp.day ?? {}) as Record<string, unknown>;
+        const volume24hUsd = parseNum(day.volume) ?? 0;
+        const rawFeeRate = parseNum(rp.feeRate);
+        const feeTierBps =
+          rawFeeRate !== null && rawFeeRate > 0
+            ? Math.max(1, Math.round(rawFeeRate * 10_000))
+            : inferFeeTierBps(dex, name);
+        const basePriceUsd = parseNum(rp.price) ?? 0;
+        const rawFeeAprPct =
+          reserveUsd > 0 ? ((volume24hUsd * (feeTierBps / 10_000) * 365) / reserveUsd) * 100 : 0;
+        pool = {
+          address: String(rp.id ?? poolAddress),
+          name,
+          dex,
+          baseSymbol,
+          quoteSymbol,
+          baseMint,
+          basePriceUsd,
+          reserveUsd,
+          volume24hUsd,
+          estimatedFeeTierBps: feeTierBps,
+          rawFeeAprPct,
+          createdAt: null,
+          priceChange24hPct: null,
+          slippage1kBps: estimateSlippageBps(1_000, reserveUsd, feeTierBps),
+          slippage10kBps: estimateSlippageBps(10_000, reserveUsd, feeTierBps),
+          slippage50kBps: estimateSlippageBps(50_000, reserveUsd, feeTierBps),
+          globalRefPriceUsd: null,
+          basisBps: null,
+        };
+        apiMode = "raydium_v3_plus_ohlc_fallback";
+      }
+    } catch {
+      pool = null;
+    }
+  }
+
+  if (!pool) return null;
+
+  // Pull real 30d historical prices from CoinGecko API v3 market_chart (or Kraken daily OHLC if CF-blocked)
   let candles: OhlcvCandle[] = [];
-  if (baseMint) {
+  if (pool.baseMint) {
     const chartUrl =
-      baseMint === "So11111111111111111111111111111111111111112"
+      pool.baseMint === "So11111111111111111111111111111111111111112"
         ? `${cgBase}/coins/solana/market_chart?vs_currency=usd&days=${limitDays}`
-        : `${cgBase}/coins/solana/contract/${encodeURIComponent(baseMint)}/market_chart?vs_currency=usd&days=${limitDays}`;
+        : `${cgBase}/coins/solana/contract/${encodeURIComponent(pool.baseMint)}/market_chart?vs_currency=usd&days=${limitDays}`;
     const chartRes = await fetchWithEdgeCacheAndRetry(
       chartUrl,
-      { Accept: "application/json" },
+      getCoinGeckoV3Headers(env),
       fetcher,
       300,
     ).catch(() => null);
@@ -332,30 +610,11 @@ async function fetchPoolAndOhlcvFallbackOn429(
     }
   }
 
-  return {
-    pool: {
-      address: String(p.pairAddress ?? poolAddress),
-      name,
-      dex,
-      baseSymbol,
-      quoteSymbol,
-      baseMint,
-      basePriceUsd,
-      reserveUsd,
-      volume24hUsd,
-      estimatedFeeTierBps: feeTierBps,
-      rawFeeAprPct,
-      createdAt: createdMs ? new Date(createdMs).toISOString() : null,
-      priceChange24hPct: parseNum(chg.h24),
-      slippage1kBps: estimateSlippageBps(1_000, reserveUsd, feeTierBps),
-      slippage10kBps: estimateSlippageBps(10_000, reserveUsd, feeTierBps),
-      slippage50kBps: estimateSlippageBps(50_000, reserveUsd, feeTierBps),
-      globalRefPriceUsd: null,
-      basisBps: null,
-    },
-    candles,
-    apiMode: "coingecko_api_v3_plus_dex_fallback",
-  };
+  if (candles.length < 3) {
+    candles = await fetchKrakenDailyOhlc(pool.baseSymbol, fetcher, limitDays);
+  }
+
+  return { pool, candles, apiMode };
 }
 
 export async function fetchTokenPoolsForComparison(
@@ -386,7 +645,7 @@ export async function fetchTokenPoolsForComparison(
     ).catch(() => null),
   ]);
   if (res.status === 404) return null;
-  if (res.status === 429 || res.status === 503) {
+  if (res.status === 429 || res.status === 503 || res.status === 403) {
     const fallback = await fetchPoolsFallbackOn429(mint, env, fetcher);
     if (fallback) return fallback;
   }
@@ -534,7 +793,7 @@ export async function fetchPoolDetailsAndOhlcv(
   ]);
 
   if (poolRes.status === 404) return null;
-  if (poolRes.status === 429 || poolRes.status === 503) {
+  if (poolRes.status === 429 || poolRes.status === 503 || poolRes.status === 403) {
     const fallback = await fetchPoolAndOhlcvFallbackOn429(
       poolAddress,
       env,
