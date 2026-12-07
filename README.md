@@ -5,6 +5,14 @@
 
 SolRange helps Solana LPs and traders **compare Raydium, Orca, Meteora & PumpSwap pools side-by-side**, **backtest concentrated liquidity ranges (`±5%` to `±40%` or Full Range) against real 30-day CoinGecko OHLCV history**, and **stress-test Fee Yield vs. Concentrated Impermanent Loss (IL)** across 9 price-move scenarios (`-40%` to `+40%`) — alongside live constant-product execution slippage and global CoinGecko price basis monitoring.
 
+- **Live Demo:** `https://solrange-lp-longtail.boxxon.workers.dev`
+
+## Screenshots
+
+![SolRange Solana CLMM Terminal & 30d CoinGecko OHLCV Range Chart](docs/screenshots/solrange-terminal.png)
+
+![SolRange 9-Scenario IL vs Fees Stress Matrix & Anti-Spoof Pool Comparator](docs/screenshots/solrange-scenarios.png)
+
 ---
 
 ## How CoinGecko API Is Used
