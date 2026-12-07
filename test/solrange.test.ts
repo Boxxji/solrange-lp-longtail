@@ -196,6 +196,93 @@ describe("SolRange Worker HTTP Routes", () => {
     expect(body.scenarios.length).toBe(9);
     expect(body.attribution.text).toBe("Data by Coingecko API");
   });
+
+  it("recovers gracefully with HTTP 200 on /api/pools and /api/simulate when public GeckoTerminal returns 429", async () => {
+    const rateLimitedFetcher: typeof fetch = async (input) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      if (url.includes("api.geckoterminal.com")) {
+        return new Response(JSON.stringify({ error: "rate limited" }), { status: 429 });
+      }
+      if (url.includes("api.dexscreener.com/tokens/v1/solana/")) {
+        return new Response(
+          JSON.stringify([
+            {
+              chainId: "solana",
+              dexId: "orca",
+              pairAddress: SAMPLE_POOL,
+              baseToken: { address: SOL_MINT, name: "Wrapped SOL", symbol: "SOL" },
+              quoteToken: { address: "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v", name: "USD Coin", symbol: "USDC" },
+              priceUsd: "150",
+              liquidity: { usd: 14_000_000 },
+              volume: { h24: 60_000_000 },
+              priceChange: { h24: 1.5 },
+              pairCreatedAt: Date.now() - 200 * 86_400_000,
+            },
+          ]),
+          { status: 200 },
+        );
+      }
+      if (url.includes("api.dexscreener.com/latest/dex/pairs/solana/")) {
+        return new Response(
+          JSON.stringify({
+            pair: {
+              chainId: "solana",
+              dexId: "orca",
+              pairAddress: SAMPLE_POOL,
+              baseToken: { address: SOL_MINT, name: "Wrapped SOL", symbol: "SOL" },
+              quoteToken: { address: "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v", name: "USD Coin", symbol: "USDC" },
+              priceUsd: "150",
+              liquidity: { usd: 14_000_000 },
+              volume: { h24: 60_000_000 },
+              priceChange: { h24: 1.5 },
+              pairCreatedAt: Date.now() - 200 * 86_400_000,
+            },
+          }),
+          { status: 200 },
+        );
+      }
+      if (url.includes("/simple/token_price/solana")) {
+        return new Response(JSON.stringify({ [SOL_MINT]: { usd: 150.1 } }), { status: 200 });
+      }
+      if (url.includes("/market_chart")) {
+        const now = Date.now();
+        const prices = Array.from({ length: 15 }, (_, i) => [
+          now - (15 - i) * 86_400_000,
+          145 + (i % 5) * 2,
+        ]);
+        return new Response(JSON.stringify({ prices }), { status: 200 });
+      }
+      return new Response(JSON.stringify({ error: "not mocked" }), { status: 404 });
+    };
+
+    const poolsRes = await handleRequest(
+      new Request(`https://solrange.example.dev/api/pools?mint=${SOL_MINT}`),
+      {},
+      rateLimitedFetcher,
+    );
+    expect(poolsRes.status).toBe(200);
+    const poolsBody = (await poolsRes.json()) as {
+      pools: SolanaPoolOverview[];
+      apiMode: string;
+      attribution: { text: string };
+    };
+    expect(poolsBody.pools.length).toBe(1);
+    expect(poolsBody.apiMode).toBe("coingecko_api_v3_plus_dex_fallback");
+    expect(poolsBody.attribution.text).toBe("Data by Coingecko API");
+
+    const simRes = await handleRequest(
+      new Request(`https://solrange.example.dev/api/simulate?pool=${SAMPLE_POOL}&deposit=5000&rangeWidthPct=15&days=30`),
+      {},
+      rateLimitedFetcher,
+    );
+    expect(simRes.status).toBe(200);
+    const simBody = (await simRes.json()) as {
+      historicalCandlesCount: number;
+      attribution: { apiMode: string; text: string };
+    };
+    expect(simBody.historicalCandlesCount).toBeGreaterThanOrEqual(10);
+    expect(simBody.attribution.text).toBe("Data by Coingecko API");
+  });
 });
 
 describe.runIf(process.env.LIVE_E2E === "1")("Live Solana CoinGecko OHLCV E2E", () => {
